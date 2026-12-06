@@ -41,6 +41,7 @@ HybridEncoder:
   expansion: 1.0
   depth_mult: 1
   act: 'silu'
+  # use_mwhl: false  # 设为 true 启用论文 §3.2 的 MWHL 下采样（默认 false 保持原有复现行为）
 
 
 DFINETransformer:

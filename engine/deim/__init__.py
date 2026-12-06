@@ -11,6 +11,7 @@ from .deim import DEIM
 
 from .matcher import HungarianMatcher
 from .hybrid_encoder import HybridEncoder
+from .hybrid_encoder2 import GHybridEncoder
 from .dfine_decoder import DFINETransformer
 from .rtdetrv2_decoder import RTDETRTransformerv2
 

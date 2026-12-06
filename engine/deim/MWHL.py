@@ -68,6 +68,8 @@ class DWT_Function(Function):
             dx = dx.view(B, 4, -1, H // 2, W // 2)
             dx = dx.transpose(1, 2).reshape(B, -1, H // 2, W // 2)
             filters = torch.cat([w_ll, w_lh, w_hl, w_hh], dim=0).repeat(C, 1, 1, 1)
+            # 混合精度下 dx 为半精度而注册缓冲区为 float32，需对齐 dtype
+            filters = filters.to(dtype=dx.dtype, device=dx.device)
             # 转置卷积实现反向传播的上采样
             dx = torch.nn.functional.conv_transpose2d(dx, filters, stride=2, groups=C)
         return dx, None, None, None, None
@@ -83,7 +85,7 @@ class IDWT_Function(Function):
         x = x.view(B, 4, -1, H, W).transpose(1, 2)
         C = x.shape[1]
         x = x.reshape(B, -1, H, W)
-        filters = filters.repeat(C, 1, 1, 1)
+        filters = filters.repeat(C, 1, 1, 1).to(dtype=x.dtype, device=x.device)
         # 转置卷积实现逆小波变换，2倍上采样
         x = torch.nn.functional.conv_transpose2d(x, filters, stride=2, groups=C)
         return x
@@ -91,7 +93,7 @@ class IDWT_Function(Function):
     @staticmethod
     def backward(ctx, dx):
         if ctx.needs_input_grad[0]:
-            filters = ctx.saved_tensors[0]
+            filters = ctx.saved_tensors[0].to(dtype=dx.dtype, device=dx.device)
             B, C, H, W = ctx.shape
             C = C // 4
             dx = dx.contiguous()
@@ -194,11 +196,13 @@ class MixPool2d(nn.Module):
         mean = x.mean()  # 全局图片均值
         x = x.unfold(2, self.k[0], self.stride[0]).unfold(3, self.k[1], self.stride[1])
         x = x.contiguous().view(x.size()[:4] + (-1,))
-        x1 = x.mean(dim=-1)[0]
+        x1 = x.mean(dim=-1)
         x2 = x.max(dim=-1)[0]
 
-        x = torch.where(x1 > mean, x1, x2)
-        return x2
+        # 【2026-11-27 修复】原实现计算了逐窗口 mix 结果却直接 return x2（恒等于 max pooling），
+        # 且 x1 取了 batch 下标 [0] 丢失 batch 维；现按 PQGNet mix pooling 语义返回逐窗口选择结果。
+        # 注意：论文接线下采样用的是下方 MWHL_Paper（α/β 加权，式(1)-(3)），本类未被 HM-DEIM 使用。
+        return torch.where(x1 > mean, x1, x2)
 
 # -------------------------- MWHL核心模块 完整对应结构图(a)全流程 --------------------------
 class MWHL(nn.Module):
@@ -206,6 +210,10 @@ class MWHL(nn.Module):
     MWHL: Max pooling-Wavelet Hybrid Layer 最大池化-小波混合下采样层
     完整对应结构图(a)全流程，核心功能：双分支互补实现2倍下采样，同时保留语义特征与结构细节
     输入：[B, C, H, W]，输出：[B, C, H/2, W/2]
+
+    【legacy 旧版实现】MaxPool 分支 + 仅取 LL 低频子带 + concat 融合，与论文 §3.2 式(1)-(3)
+    不一致；模型实际接线（engine/deim/hybrid_encoder.py）使用的是下方 MWHL_Paper（论文版），
+    本类仅为保留历史实验实现而存在。
     """
     def __init__(self, channel=32, wave = 'haar'):
         super().__init__()
@@ -232,6 +240,64 @@ class MWHL(nn.Module):
         # 步骤4：残差块特征增强，对应结构图ResBlock环节
         out = self.ResBlock(e2)
         return out
+
+
+class MWHL_Paper(nn.Module):
+    """
+    论文版 MWHL（最大池化-小波混合下采样层），对应 sn-article.tex §3.2 Eq.(1)-(3)。
+
+    与上方 PQGNet 原版 MWHL 的区别：真正使用 mix pooling（max/avg 加权求和），
+    并显式利用 Haar DWT 的三个高频子带（LH/HL/HH）参与融合，而非丢弃。
+
+    给定输入 f ∈ R^{C×H×W}：
+      Eq.(1) 分支A：X_mp = alpha * MaxPool2d(f) + beta * AvgPool2d(f)，默认 alpha=beta=0.33
+             分支B：复用 DWT_2D 得到 LL/LH/HL/HH 四子带，每子带 C×H/2×W/2
+      Eq.(2) 融合：X_low = X_mp + X_LL；
+             X_high = concat([X_LH, X_HL, X_HH])，形状 3C×H/2×W/2；
+             X_fuse = concat([X_low, X_high])，形状 4C×H/2×W/2
+      Eq.(3) 1×1 卷积将 4C 降回 C，随后接 ResidualLeakBlock(C, C) 增强
+    输出 Y ∈ R^{C×H/2×W/2}。
+
+    Args:
+        channel: 输入/输出通道数 C
+        wave: 小波基，默认 'haar'
+        alpha: mix pooling 中 max pooling 的权重，默认 0.33
+        beta: mix pooling 中 avg pooling 的权重，默认 0.33
+    """
+
+    def __init__(self, channel=32, wave='haar', alpha=0.33, beta=0.33):
+        super().__init__()
+        self.channel = channel
+        self.alpha = alpha
+        self.beta = beta
+
+        # 分支A：mix pooling（Eq.1）
+        self.maxpool = nn.MaxPool2d(2, 2)
+        self.avgpool = nn.AvgPool2d(2, 2)
+
+        # 分支B：Haar DWT 四子带
+        self.dwt = DWT_2D(wave)
+
+        # 融合（Eq.2-Eq.3）：4C -> C 的 1×1 卷积 + 残差增强
+        self.conv_D = nn.Conv2d(channel * 4, channel, kernel_size=1, stride=1, padding=0)
+        self.ResBlock = ResidualLeakBlock(channel, channel)
+
+    def forward(self, x):
+        # Eq.(1) 分支A：max/avg 加权求和的 mix pooling
+        x_mp = self.alpha * self.maxpool(x) + self.beta * self.avgpool(x)
+
+        # 分支B：DWT 分解为 LL/LH/HL/HH 四个子带
+        x_ll, x_lh, x_hl, x_hh = self.dwt(x).split(self.channel, dim=1)
+
+        # Eq.(2) 低频相加 + 三个高频沿通道拼接，再与低频拼接成 4C
+        x_low = x_mp + x_ll
+        x_high = torch.cat([x_lh, x_hl, x_hh], dim=1)
+        x_fuse = torch.cat([x_low, x_high], dim=1)
+
+        # Eq.(3) 1×1 卷积降维 + 残差增强
+        y = self.conv_D(x_fuse)
+        return self.ResBlock(y)
+
 
 # 模块测试代码
 if __name__ == "__main__":

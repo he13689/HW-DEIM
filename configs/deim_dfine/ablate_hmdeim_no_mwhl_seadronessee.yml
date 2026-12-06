@@ -1,0 +1,11 @@
+# ==============================================================================
+# 消融 A：去掉 MWHL 下采样，保留 HGE（超图分支 + EnCover）
+# 继承 HM-DEIM 主线配置，仅将 use_mwhl 置 False（退回 SCDown）
+# 对应论文 Table 5 第 3 行（Baseline + HGE）
+# ==============================================================================
+__include__: ['./hmdeim_hgnetv2_l_seadronessee.yml']
+
+output_dir: ./outputs/ablate_hmdeim_no_mwhl_seadronessee
+
+HMDEIMEncoder:
+  use_mwhl: false

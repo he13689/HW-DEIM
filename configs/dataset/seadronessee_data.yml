@@ -1,0 +1,44 @@
+# ==============================================================================
+# SeaDronesSee ODV2 数据集配置（与 algae_data.yml 同构的仓库惯例位置）
+# 数据目录：相对仓库根目录的 datasets/seadronessee/
+#   ├── train/  valid/  test/        ← SeaDronesSee 图片文件夹（换机时放入）
+#   └── annotations/{train,val,test}.json ← COCO 标注（已随移植包附带）
+# 本机快捷方式：D:\projects\HDEIM\datasets\seadronessee → (junction)
+#   D:\images\SeaDronesSee ODV2.v10-rebalanced-original-train-val.coco
+# 类别（5 类，id 1..5）：boat / buoy / jetski / life_saving_appliances / swimmer
+#   num_classes = 最大类别 id + 1 = 6（与 data2 惯例一致：
+#   损失中 one-hot scatter 要求 label < num_classes，不能写成 5）
+# 注意：本文件不定义 transforms —— 深合并语义下只覆盖数据集字段，
+#   Dense O2O 增强（Mosaic/MixUp/多尺度，来自 base/deim.yml）自动保留。
+# ==============================================================================
+task: detection
+
+evaluator:
+  type: CocoEvaluator
+  iou_types: ['bbox', ]
+
+num_classes: 6
+remap_mscoco_category: False
+
+train_dataloader:
+  type: DataLoader
+  dataset:
+    type: CocoDetection
+    img_folder: 'datasets/seadronessee/train'
+    ann_file: 'datasets/seadronessee/annotations/train.json'
+    return_masks: False
+  shuffle: True
+  num_workers: 4
+  drop_last: True
+  total_batch_size: 8   # 按论文 §4.1 bs=8；如需对齐发布配置默认可改回 32（见补充方案 B5）
+
+val_dataloader:
+  type: DataLoader
+  dataset:
+    type: CocoDetection
+    img_folder: 'datasets/seadronessee/valid'
+    ann_file: 'datasets/seadronessee/annotations/val.json'
+    return_masks: False
+  shuffle: False
+  num_workers: 4
+  drop_last: False

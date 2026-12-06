@@ -1,0 +1,30 @@
+# ==============================================================================
+# HGE(Encover) 变体：engine/deim/hybrid_encoder2.py::GHybridEncoder
+# （超图输出经 hgfuse 融合进 P5 + EnCover 卷积注意力作 encoder layer，仅 FPN、无 PAN/MWHL）
+# 注意：该变体与 hm_deim_hgnetv2_l_seadronessee.yml 的接线不同（广播融合 vs 单点融合），
+# 对应补充方案第三节"路线 A/B"决策，两套配置均保证可运行，供作者核对论文口径。
+# ==============================================================================
+__include__: [
+  './hm_deim_hgnetv2_l_seadronessee.yml'
+]
+
+output_dir: ./outputs/hge_encover_hgnetv2_l_seadronessee
+
+DEIM:
+  encoder: GHybridEncoder
+
+GHybridEncoder:
+  in_channels: [512, 1024, 2048]
+  feat_strides: [8, 16, 32]
+
+  hidden_dim: 256
+  use_encoder_idx: [2]
+  num_encoder_layers: 1
+  nhead: 8
+  dim_feedforward: 1024
+  dropout: 0.
+  enc_act: 'gelu'
+
+  expansion: 1.0
+  depth_mult: 1
+  act: 'silu'

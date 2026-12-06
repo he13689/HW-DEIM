@@ -1,0 +1,92 @@
+# ==============================================================================
+# HM-DEIM V2 + SeaDronesSee ODV2 —— 严格按论文 §3 结构 + §4.1 超参数
+# ------------------------------------------------------------------------------
+# 结构修正（相对 V1 hmdeim_paper_hgnetv2_l_seadronessee.yml）：
+#   1. **无 PAN**（论文 L188: HGE 接管 CCFF 的上采样路径），只保留 FPN top-down；
+#   2. **Fuse 输出最小尺度 20×20**（论文 L199-201：三层特征经 MWHL resize 到同一
+#      shape R^{C×W_n×H_n}），Fuse 内 2 个 MWHL downsample、无 upsample：
+#         f3(80) --MWHL_1--> 40 --MWHL_2--> 20
+#         f4(40) -------------MWHL_2--> 20
+#         f5(20) -------------------------> 20（直通）
+#   3. hgfuse 不再下采样（Y_hg 已 20×20，直接与 P5 拼接），EnCover 仍在 20×20。
+#
+# 模型：engine/deim/hmdeim_encoder_v2.py::HMDEIMEncoderV2
+# MWHL：engine/deim/mwhl_paper_strict.py::MWHL_Paper_1x1（论文式(3) ResB_{1x1}）
+#
+# 论文 §4.1 超参（L303）：
+#   learning rate of backbone = 0.00002
+#   overall learning rate     = 0.00005
+#   weight decay              = 0.0001
+#   batch size                = 8
+#   epoch                     = 100
+#
+# 训练：.venv/Scripts/python.exe train3.py ^
+#         -c configs/deim_dfine/hmdeim_v2_paper_hgnetv2_l_seadronessee.yml --use-amp --seed=0
+# ==============================================================================
+__include__: [
+  './deim_hgnetv2_l_coco.yml',
+  '../dataset/seadronessee_data.yml'
+]
+
+output_dir: ./outputs/hmdeim_v2_paper_seadronessee_100e
+
+DEIM:
+  encoder: HMDEIMEncoderV2
+
+HMDEIMEncoderV2:
+  in_channels: [512, 1024, 2048]
+  feat_strides: [8, 16, 32]
+
+  hidden_dim: 256
+  use_encoder_idx: [2]
+  num_encoder_layers: 1
+  nhead: 8
+  dim_feedforward: 1024
+  dropout: 0.
+  enc_act: 'gelu'
+
+  expansion: 1.0
+  depth_mult: 1
+  act: 'silu'
+
+  # 论文 Table 5 / Table 6 消融开关
+  use_hyper_graph: true     # HGE（MWHL-Fuse + 超图三分支 + EnCover）
+  use_encover: true         # EnCover 空间注意力（False → 标准自注意力）
+  use_mwhl: true            # Fuse 内的 MWHL（False → AvgPool2d 对照）
+  # True → 论文式(3) 的 ResB_{1×1}（参数量与 Table 5 的「+MWHL 仅 +0.7M」吻合）
+  mwhl_strict: true
+
+HGNetv2:
+  local_model_dir: 'weights/'
+
+# ------------------------------------------------------------------------------
+# 论文 §4.1 训练超参数（L303）
+# ------------------------------------------------------------------------------
+epoches: 100
+
+optimizer:
+  type: AdamW
+  params:
+    - params: '^(?=.*backbone)(?!.*norm|bn).*$'
+      lr: 0.00002
+    - params: '^(?=.*(?:encoder|decoder))(?=.*(?:norm|bn)).*$'
+      weight_decay: 0.
+  lr: 0.00005
+  betas: [0.9, 0.999]
+  weight_decay: 0.0001
+
+train_dataloader:
+  total_batch_size: 8
+  dataset:
+    transforms:
+      policy:
+        epoch: [4, 50, 92]
+  collate_fn:
+    base_size_repeat: null   # null → 关闭多尺度缩放（EnCover 固定 640）
+    mixup_epochs: [4, 50]
+    stop_epoch: 92
+
+# 4 阶段策略按 58→100 epoch 等比例换算
+flat_epoch: 50
+no_aug_epoch: 8
+warmup_iter: 2000

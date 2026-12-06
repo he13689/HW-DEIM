@@ -39,6 +39,20 @@ def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, cri
 
     cur_iters = epoch * len(data_loader)
 
+    # BN 统计量备份：前向时 BatchNorm 会 in-place 更新 running_mean/var，
+    # 若该 batch 出现 NaN，统计量会被污染并累积。检测到 NaN 时据此恢复。
+    import torch.nn as nn
+    _bn_layers = [m for m in model.modules() if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d,
+                                                                nn.SyncBatchNorm))]
+
+    def _backup_bn():
+        return [(m, m.running_mean.clone(), m.running_var.clone()) for m in _bn_layers]
+
+    def _restore_bn(bak):
+        for m, mean, var in bak:
+            m.running_mean.copy_(mean)
+            m.running_var.copy_(var)
+
     for i, (samples, targets) in enumerate(metric_logger.log_every(data_loader, print_freq, header)):
         samples = samples.to(device)
         targets = [{k: v.to(device) for k, v in t.items()} for t in targets]
@@ -46,20 +60,36 @@ def train_one_epoch(self_lr_scheduler, lr_scheduler, model: torch.nn.Module, cri
         metas = dict(epoch=epoch, step=i, global_step=global_step, epoch_step=len(data_loader))
 
         if scaler is not None:
+            _bn_bak = _backup_bn()
             with torch.autocast(device_type=str(device), cache_enabled=True):
                 outputs = model(samples, targets=targets)
 
-            if torch.isnan(outputs['pred_boxes']).any() or torch.isinf(outputs['pred_boxes']).any():
-                print(outputs['pred_boxes'])
-                state = model.state_dict()
-                new_state = {}
-                for key, value in model.state_dict().items():
-                    # Replace 'module' with 'model' in each key
-                    new_key = key.replace('module.', '')
-                    # Add the updated key-value pair to the state dictionary
-                    state[new_key] = value
-                new_state['model'] = state
-                dist_utils.save_on_master(new_state, "./NaN.pth")
+            # 数值稳健性：跳过产生 NaN/Inf 预测框的 batch，避免 GIoU 断言崩溃。
+            # 只要检查所有含张量的输出（主输出 + aux），一旦异常即丢弃该 batch 的梯度。
+            _bad = False
+            for _v in outputs.values():
+                if isinstance(_v, torch.Tensor) and not torch.isfinite(_v).all():
+                    _bad = True
+                    break
+                if isinstance(_v, (list, tuple)):
+                    for _x in _v:
+                        if isinstance(_x, dict):
+                            for _t in _x.values():
+                                if isinstance(_t, torch.Tensor) and not torch.isfinite(_t).all():
+                                    _bad = True
+                                    break
+                        elif isinstance(_x, torch.Tensor) and not torch.isfinite(_x).all():
+                            _bad = True
+                            break
+                    if _bad:
+                        break
+            if _bad:
+                # 恢复 BN 统计量到该 batch 之前，避免 NaN 累积污染
+                _restore_bn(_bn_bak)
+                if dist_utils.is_main_process():
+                    print(f'[warn] skip non-finite batch at epoch {epoch} step {i}')
+                optimizer.zero_grad(set_to_none=True)
+                continue
 
             with torch.autocast(device_type=str(device), enabled=False):
                 loss_dict = criterion(outputs, targets, **metas)

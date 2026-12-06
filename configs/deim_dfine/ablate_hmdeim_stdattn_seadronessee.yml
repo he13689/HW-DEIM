@@ -1,0 +1,11 @@
+# ==============================================================================
+# 消融 C：EnCover 换成标准自注意力（论文 Table 6「HM-DEIM_{-Encover}」）
+# 继承 HM-DEIM 主线配置，仅将 use_encover 置 False
+# 注意：标准自注意力路径使用 2D sin-cos 位置编码，故 num_encoder_layers 可 >1
+# ==============================================================================
+__include__: ['./hmdeim_hgnetv2_l_seadronessee.yml']
+
+output_dir: ./outputs/ablate_hmdeim_stdattn_seadronessee
+
+HMDEIMEncoder:
+  use_encover: false

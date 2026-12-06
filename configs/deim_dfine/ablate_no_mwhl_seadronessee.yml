@@ -1,0 +1,9 @@
+# 消融 A：去掉 MWHL 下采样，保留 HGE 超图分支
+# 继承 HM-DEIM 主线配置，仅将 use_mwhl 置 False
+__include__: ['./hm_deim_hgnetv2_l_seadronessee.yml']
+
+output_dir: ./outputs/ablate_no_mwhl_seadronessee
+
+HybridEncoder:
+  use_mwhl: false
+  use_hyper_graph: true

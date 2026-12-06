@@ -1,0 +1,16 @@
+# ==============================================================================
+# HM-DEIM 完整模型 + SeaDronesSee ODV2
+# 数据集定义统一放在 configs/dataset/seadronessee_data.yml（与 algae_data.yml 同构），
+# 本文件只负责模型组合（hyper_graph + MWHL）与输出目录。
+# 训练：torchrun --master_port=7777 --nproc_per_node=1 train.py ^
+#         -c configs/deim_dfine/hm_deim_hgnetv2_l_seadronessee.yml --use-amp --seed=0
+# ==============================================================================
+__include__: [
+  './hm_deim_hgnetv2_l.yml',
+  '../dataset/seadronessee_data.yml'
+]
+
+output_dir: ./outputs/hm_deim_hgnetv2_l_seadronessee
+
+# epoches / 学习率如需对齐论文 §4.1（epoch=100、lr 5e-5/2e-5、wd 1e-4），
+# 在此处显式覆盖后再提交审稿用配置，见补充方案第二节 B5。

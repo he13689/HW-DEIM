@@ -1,0 +1,65 @@
+# ==============================================================================
+# HM-DEIM 完整模型 + SeaDronesSee ODV2 —— **论文 §4.1 超参数**
+# ------------------------------------------------------------------------------
+# 训练超参数严格对齐论文 sn-article.tex L303：
+#   learning rate of backbone = 0.00002
+#   overall learning rate     = 0.00005
+#   weight decay              = 0.0001
+#   batch size                = 8
+#   epoch                     = 100
+#
+# 模型组成（对应论文 §3.2 / §3.3）：
+#   HGE  = engine/deim/hmdeim_encoder.py::HMDEIMEncoder
+#          ├─ HyperGraph(256, 256)  §3.3 式(1)-(5)：K=2 并行 C3AH 高阶分支
+#          │                          + DSC3k 低阶分支 + shortcut，1×1 融合出单图 Y_hg
+#          ├─ hgfuse                 Y_hg 下采样后与 P5 融合 → EnCover 输入 I（20×20 = W_hge/2）
+#          └─ EnCover                §3.3 空间注意力精修（替代原 Transformer encoder）
+#   MWHL = engine/deim/mwhl_paper_strict.py::MWHL_Paper_1x1
+#          §3.2 式(1)-(3)：α/β mix pooling + Haar 四子带 + X_low = X_mp + X_LL
+#          + 三高频拼接 + ResB_{1×1} 融合，替换 CCFF/PAN 的 SCDown 下采样
+#
+# EnCover 要求固定 640×640 输入 → collate_fn.base_size_repeat 置空关闭多尺度缩放。
+#
+# 训练：.venv/Scripts/python.exe train2.py ^
+#         -c configs/deim_dfine/hmdeim_paper_hgnetv2_l_seadronessee.yml --use-amp --seed=0
+# ==============================================================================
+__include__: [
+  './hmdeim_hgnetv2_l_seadronessee.yml'
+]
+
+output_dir: ./outputs/hmdeim_paper_seadronessee_100e
+
+# ------------------------------------------------------------------------------
+# 论文 §4.1 训练超参数（L303）
+# ------------------------------------------------------------------------------
+epoches: 100
+
+optimizer:
+  type: AdamW
+  params:
+    - params: '^(?=.*backbone)(?!.*norm|bn).*$'
+      lr: 0.00002        # 论文：learning rate of backbone = 0.00002
+    - params: '^(?=.*(?:encoder|decoder))(?=.*(?:norm|bn)).*$'
+      weight_decay: 0.
+  lr: 0.00005            # 论文：overall learning rate = 0.00005
+  betas: [0.9, 0.999]
+  weight_decay: 0.0001   # 论文：weight decay = 0.0001
+
+train_dataloader:
+  total_batch_size: 8    # 论文：batch size = 8
+  dataset:
+    transforms:
+      policy:
+        epoch: [4, 50, 92]
+  collate_fn:
+    mixup_epochs: [4, 50]
+    stop_epoch: 92
+
+# ------------------------------------------------------------------------------
+# 4 阶段训练策略按 58→100 epoch 等比例换算（沿用 DEIM 的 flatcosine 约定）
+#   58 轮版：[4, 29, 50]，flat_epoch=29，no_aug_epoch=8
+#   100 轮版：[4, 50, 92]，flat_epoch=50，no_aug_epoch=8
+# ------------------------------------------------------------------------------
+flat_epoch: 50
+no_aug_epoch: 8
+warmup_iter: 2000

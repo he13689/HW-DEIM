@@ -6,3 +6,4 @@ tensorboard
 scipy
 calflops
 transformers
+PyWavelets>=1.4

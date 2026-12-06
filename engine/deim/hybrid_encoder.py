@@ -776,6 +776,8 @@ class HybridEncoder(nn.Module):
                  act='silu',
                  eval_spatial_size=None,
                  version='dfine',
+                 use_mwhl=False,
+                 use_hyper_graph=True,
                  ):
         super().__init__()
         self.in_channels = in_channels
@@ -785,6 +787,10 @@ class HybridEncoder(nn.Module):
         self.num_encoder_layers = num_encoder_layers
         self.pe_temperature = pe_temperature
         self.eval_spatial_size = eval_spatial_size
+        # 论文 §3.2 MWHL 下采样开关；默认 False 保持原有行为与已有权重兼容
+        self.use_mwhl = use_mwhl
+        # 超图分支开关（R2.3/R2.4 与 Table 5 纯基线复现需要）；默认 True 保持原有行为
+        self.use_hyper_graph = use_hyper_graph
         self.out_channels = [hidden_dim for _ in range(len(in_channels))]
         self.out_strides = feat_strides
 
@@ -827,18 +833,27 @@ class HybridEncoder(nn.Module):
 
         # bottom-up pan
         self.downsample_convs = nn.ModuleList()
+        self.mwhl_downsample = nn.ModuleList()
         self.pan_blocks = nn.ModuleList()
+        if self.use_mwhl:
+            # 延迟导入：use_mwhl=False（默认）时不引入 PyWavelets 依赖，保持原有环境可用
+            from .MWHL import MWHL_Paper
         for _ in range(len(in_channels) - 1):
-            self.downsample_convs.append(
-                nn.Sequential(SCDown(hidden_dim, hidden_dim, 3, 2, act=act)) \
-                    if version == 'dfine' else ConvNormLayer_fuse(hidden_dim, hidden_dim, 3, 2, act=act)
-            )
+            if self.use_mwhl:
+                # 论文 §3.2：输入输出均为 hidden_dim 通道、空间减半，与 SCDown 对齐
+                self.mwhl_downsample.append(MWHL_Paper(channel=hidden_dim, wave='haar'))
+            else:
+                self.downsample_convs.append(
+                    nn.Sequential(SCDown(hidden_dim, hidden_dim, 3, 2, act=act)) \
+                        if version == 'dfine' else ConvNormLayer_fuse(hidden_dim, hidden_dim, 3, 2, act=act)
+                )
             self.pan_blocks.append(
                 RepNCSPELAN4(hidden_dim * 2, hidden_dim, hidden_dim * 2, round(expansion * hidden_dim // 2), round(3 * depth_mult), act=act) \
                     if version == 'dfine' else CSPLayer(hidden_dim * 2, hidden_dim, round(3 * depth_mult), act=act, expansion=expansion, bottletype=VGGBlock)
             )
 
-        self.hyper_graph = HyperGraph(hidden_dim, hidden_dim*3)
+        if self.use_hyper_graph:
+            self.hyper_graph = HyperGraph(hidden_dim, hidden_dim*3)
 
         self.downsample = nn.AvgPool2d(kernel_size=2)
         self.upsample = nn.Upsample(scale_factor=2, mode='nearest')
@@ -884,13 +899,18 @@ class HybridEncoder(nn.Module):
         proj_feats = [self.input_proj[i](feat) for i, feat in enumerate(feats)]
 
         # 加入hypervce [256 80 80， 256 40 40， 256 20 20] -> 256 40 40
-        hg = self.hyper_graph(proj_feats)
+        if self.use_hyper_graph:
+            hg = self.hyper_graph(proj_feats)
 
-        hg_list = self.defuse(hg)
-        # 将超图加到原有features中
-        proj_feats[0] += hg_list[0]
-        proj_feats[1] += hg_list[1]
-        proj_feats[2] += hg_list[2]
+            hg_list = self.defuse(hg)
+            # 将超图特征融合回三个尺度。
+            # 【2026-11-27 修复】此处原为 in-place 的 proj_feats[i] += hg_list[i]：
+            # FuseModule 对 proj_feats[0] 的 AvgPool 反向传播仍需要该张量，原地改写会导致
+            # backward 报 "modified by an inplace operation ... AvgPool2DBackward0"，训练无法进行。
+            # 必须使用 out-of-place 相加（已实测验证 forward/backward/单步优化全通过）。
+            proj_feats = [proj_feats[0] + hg_list[0],
+                          proj_feats[1] + hg_list[1],
+                          proj_feats[2] + hg_list[2]]
 
         # encoder
         if self.num_encoder_layers > 0:
@@ -922,11 +942,10 @@ class HybridEncoder(nn.Module):
         for idx in range(len(self.in_channels) - 1):
             feat_low = outs[-1]
             feat_height = inner_outs[idx + 1]
-            downsample_feat = self.downsample_convs[idx](feat_low)
+            downsample_feat = self.mwhl_downsample[idx](feat_low) if self.use_mwhl else self.downsample_convs[idx](feat_low)
             out = self.pan_blocks[idx](torch.concat([downsample_feat, feat_height], dim=1))
             outs.append(out)
 
-        print(len(outs))
         # 1 256 80 80
         # 1 256 40 40
         # 1 256 20 20

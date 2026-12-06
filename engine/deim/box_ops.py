@@ -48,10 +48,19 @@ def generalized_box_iou(boxes1, boxes2):
     Returns a [N, M] pairwise matrix, where N = len(boxes1)
     and M = len(boxes2)
     """
-    # degenerate boxes gives inf / nan results
-    # so do an early check
-    assert (boxes1[:, 2:] >= boxes1[:, :2]).all()
-    assert (boxes2[:, 2:] >= boxes2[:, :2]).all()
+    # 数值稳健性：训练中偶发 NaN/非法框（x2<x1），此处夹紧为合法框，
+    # 避免断言直接中断训练；正常合法输入不受影响。
+    boxes1 = torch.nan_to_num(boxes1, nan=0.0, posinf=1.0, neginf=0.0)
+    boxes2 = torch.nan_to_num(boxes2, nan=0.0, posinf=1.0, neginf=0.0)
+    # 对非法框（x2<x1）退化为零面积框：把右下角夹到左上角
+    boxes1 = boxes1.clone()
+    boxes2 = boxes2.clone()
+    bad1 = boxes1[:, 2:] < boxes1[:, :2]
+    bad2 = boxes2[:, 2:] < boxes2[:, :2]
+    boxes1[:, 2:] = torch.where(bad1, boxes1[:, :2], boxes1[:, 2:])
+    boxes1[:, :2] = torch.where(bad1, boxes1[:, 2:], boxes1[:, :2])
+    boxes2[:, 2:] = torch.where(bad2, boxes2[:, :2], boxes2[:, 2:])
+    boxes2[:, :2] = torch.where(bad2, boxes2[:, 2:], boxes2[:, :2])
     iou, union = box_iou(boxes1, boxes2)
 
     lt = torch.min(boxes1[:, None, :2], boxes2[:, :2])

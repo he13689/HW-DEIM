@@ -17,9 +17,8 @@ import torch.nn.functional as F
 from .utils import get_activation
 
 from ..core import register
-from .p import Foc
 
-__all__ = ['HybridEncoder']
+__all__ = ['GHybridEncoder']
 
 
 class ConvNormLayer_fuse(nn.Module):
@@ -757,24 +756,29 @@ class HyperGraph(nn.Module):
         return self.cv2(torch.cat(y, 1))
 
 class ConvAttentionLayer(nn.Module):
+    """卷积投影 + 多头自注意力。
+
+    【2026-11-27 修复】原实现的 qconv/kconv 以空间宽/高（20）作为通道数（Conv(20, 20, 3, 1, 1)），
+    仅适用于 640 输入下 20×20 的 P5 特征；输入尺寸一旦变化（多尺度训练 480–800）即崩溃。
+    现改为对 [B, C, H, W] 的常规 3×3 卷积投影，任意输入尺寸均可运行，
+    注意力本体（nn.MultiheadAttention）保持不变。
+    """
+
     def __init__(self, d_model,
                  nhead,
                  dropout=0.1):
         super().__init__()
         self.dmodel = d_model
-        self.qconv = Conv(20, 20, 3, 1, 1)
-        self.kconv = Conv(20, 20, 3, 1, 1)
+        self.qconv = Conv(d_model, d_model, 3, 1, 1)
+        self.kconv = Conv(d_model, d_model, 3, 1, 1)
         self.vconv = Conv(d_model, d_model, 3, 1, 1)
         self.main = Conv(d_model, d_model, 1, 1, 0)
         self.self_attn = nn.MultiheadAttention(d_model, nhead, dropout, batch_first=True)
 
     def forward(self, x, attn_mask=None):
-        # q: 4, 256, 20, 20 -> 4, 20, 256, 20
-        # k: 4, 256, 20, 20 -> 4, 20, 20, 256
-        # v: 4, 256, 20, 20
-
-        q = self.qconv(x.permute(0, 2, 1, 3)).permute(0, 2, 1, 3).flatten(2).transpose(1, 2)
-        k = self.kconv(x.permute(0, 3, 2, 1)).permute(0, 3, 2, 1).flatten(2).transpose(1, 2)
+        # x: [B, C, H, W] -> q/k/v: [B, H*W, C]
+        q = self.qconv(x).flatten(2).transpose(1, 2)
+        k = self.kconv(x).flatten(2).transpose(1, 2)
         v = self.vconv(x).flatten(2).transpose(1, 2)
         y, _ = self.self_attn(q, k, value=v, attn_mask=attn_mask)
         return y
@@ -830,7 +834,8 @@ class EnCover(nn.Module):
         return x
 
 
-@register()
+# 注意：本文件内的 HybridEncoder 为历史版本副本，不再注册进全局 registry，
+# 以免与 engine/deim/hybrid_encoder.py 中的正式 HybridEncoder 同名冲突。
 class HybridEncoder(nn.Module):
     __share__ = ['eval_spatial_size', ]
 
@@ -1014,10 +1019,6 @@ class GHybridEncoder(nn.Module):
         self.out_channels = [hidden_dim for _ in range(len(in_channels))]
         self.out_strides = feat_strides
 
-        self.foc = False
-        if self.foc:
-            self.foc_m = Foc(in_channels[1:], hidden_dim, hidden_dim, r=2.)
-
         # channel projection
         self.input_proj = nn.ModuleList()
         for in_channel in in_channels:
@@ -1120,8 +1121,6 @@ class GHybridEncoder(nn.Module):
 
     def forward(self, feats):
         assert len(feats) == len(self.in_channels)
-        if self.foc:
-            feats[1:] = self.foc_m(feats[1:])
         proj_feats = [self.input_proj[i](feat) for i, feat in enumerate(feats)]
 
         # 加入hypervce [256 80 80， 256 40 40， 256 20 20] -> 256 40 40

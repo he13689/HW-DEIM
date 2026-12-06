@@ -1,0 +1,84 @@
+# ==============================================================================
+# HM-DEIM 完整模型 + SeaDronesSee ODV2
+# ------------------------------------------------------------------------------
+# 模型组成（对应论文 sn-article.tex §3.2 / §3.3）：
+#   HGE  = engine/deim/hmdeim_encoder.py::HMDEIMEncoder
+#          ├─ HyperGraph(256, 256)      §3.3 式(1)-(5)：K=2 并行 C3AH 高阶分支
+#          │                             + DSC3k 低阶分支 + shortcut，1×1 融合出单图 Y_hg
+#          ├─ hgfuse                    Y_hg 下采样后与 P5 融合 → EnCover 输入 I（20×20 = W_hge/2）
+#          └─ EnCover                   §3.3 空间注意力精修（替代原 Transformer encoder）
+#   MWHL = engine/deim/MWHL.py::MWHL_Paper
+#          §3.2 式(1)-(3)：α/β mix pooling + Haar 四子带 + X_low = X_mp + X_LL
+#          + 三高频拼接 + 1×1 融合 + ResB，替换 CCFF/PAN 的 SCDown 下采样
+#
+# 与 engine/deim/hybrid_encoder2.py::GHybridEncoder 的差异：
+#   GHybridEncoder 把 PAN 整段注释掉了（无下采样位），因此 MWHL 无处可接；
+#   本配置对应的 HMDEIMEncoder 补回了 PAN 并以 MWHL 下采样，与论文 Fig.3 右侧
+#   「DownC 位置放 MWHL」的画法一致。
+#
+# EnCover 要求固定 640×640 输入：
+#   下方 collate_fn.base_size_repeat 置空以关闭多尺度缩放（DEIM 默认会随机
+#   在 480~800 之间缩放 batch，会破坏 EnCover 的固定 640 约定）。
+#
+# 训练：torchrun --nproc_per_node=1 train2.py ^
+#         -c configs/deim_dfine/hmdeim_hgnetv2_l_seadronessee.yml --use-amp --seed=0
+# ==============================================================================
+__include__: [
+  './deim_hgnetv2_l_coco.yml',
+  '../dataset/seadronessee_data.yml'
+]
+
+output_dir: ./outputs/hmdeim_hgnetv2_l_seadronessee
+
+DEIM:
+  encoder: HMDEIMEncoder
+
+HMDEIMEncoder:
+  in_channels: [512, 1024, 2048]
+  feat_strides: [8, 16, 32]
+
+  hidden_dim: 256
+  use_encoder_idx: [2]
+  num_encoder_layers: 1
+  nhead: 8
+  dim_feedforward: 1024
+  dropout: 0.
+  enc_act: 'gelu'
+
+  expansion: 1.0
+  depth_mult: 1
+  act: 'silu'
+
+  # 论文 Table 5 / Table 6 消融开关
+  use_hyper_graph: true     # HGE（超图分支 + EnCover）
+  use_encover: true         # EnCover 空间注意力（False → 标准自注意力）
+  use_mwhl: true            # MWHL 下采样（False → SCDown）
+  # True → 论文式(3) 的 ResB_{1×1}（参数量与 Table 5 的「+MWHL 仅 +0.7M」吻合）
+  # False → 仓库现版 MWHL_Paper（含 5×5 卷积残差块，参数增量约 +6.0M，与论文不符）
+  mwhl_strict: true
+
+# ---- EnCover 要求固定 640×640：关闭多尺度训练缩放 ----
+train_dataloader:
+  collate_fn:
+    base_size_repeat: null   # null → BatchImageCollateFunction 不再随机缩放 batch
+
+HGNetv2:
+  local_model_dir: 'weights/'   # B4 backbone 预训练权重随仓库携带于 weights/
+
+# ------------------------------------------------------------------------------
+# 训练超参沿用 DEIM 发布配置（epoches=58），与正在跑的对比实验保持同口径；
+# 若要严格对齐论文 §4.1（epoch=100、bs=8、lr 5e-5/2e-5、wd 1e-4），取消下述注释：
+# epoches: 100
+# optimizer:
+#   type: AdamW
+#   params:
+#     - params: '^(?=.*backbone)(?!.*norm|bn).*$'
+#       lr: 0.00002
+#     - params: '^(?=.*(?:encoder|decoder))(?=.*(?:norm|bn)).*$'
+#       weight_decay: 0.
+#   lr: 0.00005
+#   betas: [0.9, 0.999]
+#   weight_decay: 0.0001
+# train_dataloader:
+#   total_batch_size: 8
+# ------------------------------------------------------------------------------

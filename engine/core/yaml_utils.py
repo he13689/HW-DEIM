@@ -27,7 +27,12 @@ def load_config(file_path, cfg=dict()):
     _, ext = os.path.splitext(file_path)
     assert ext in ['.yml', '.yaml'], "only support yaml files"
 
-    with open(file_path) as f:
+    # 必须显式指定 encoding='utf-8'：
+    # 本机系统区域设置为 zh-CN（ACP=936），当 Python 未启用 UTF-8 模式时（如由
+    # Task Scheduler 启动的独立会话，其环境不含 PYTHONUTF8=1），open() 默认按
+    # GBK 解码，读取含中文注释的 UTF-8 配置文件会抛
+    # UnicodeDecodeError: 'gbk' codec can't decode byte 0x80 ...。
+    with open(file_path, encoding='utf-8') as f:
         file_cfg = yaml.load(f, Loader=yaml.Loader)
         if file_cfg is None:
             return {}
