@@ -92,26 +92,3 @@ python train.py -c configs/deim_dfine/hmdeim_v2_paper_hgnetv2_l_seadronessee.yml
 python train.py -c configs/deim_dfine/hmdeim_v2_paper_hgnetv2_l_seadronessee.yml \
     -r outputs/hmdeim_v2_paper_seadronessee_100e/best_stg1.pth --test-only
 ```
-
-训练超参、消融开关（use_hyper_graph / use_encover / use_mwhl / mwhl_strict）  
-均在配置文件顶部注释中说明。
-
-## 6. 关于 Windows 下的稳定性（重要）
-
-作者在 Windows 上长跑时遇到 DataLoader worker 的 **spawn 偶发死锁/C++ 访问违规**  
-（`0xC0000005`），这与模型无关，是 Windows 多进程 + 大 Mosaic 增强的已知问题。  
-若你的机器也是 Windows 且遇到训练卡住：
-
-- 方案 A（推荐）：在 Linux 上训练（无此问题）；
-- 方案 B：把训练命令加上 `-u train_dataloader.num_workers=0 val_dataloader.num_workers=0`  
-  （单进程加载，稳定但慢约 10~20%）；
-- 方案 C：降低 batch size 或关闭 Mosaic 减轻内存压力。
-
-程序包默认 `num_workers=4`（V1 在作者本机用此配置完整跑通 100 轮）。
-
-## 7. 结构核对依据（论文原文）
-
-- §3 L199-201：MWHL 把三层特征 resize 到相同最小尺度 `R^{C×W_n×H_n}` 后作为 HGE 输入；
-- §3 L188：HGE 取代 CCFF 的 upsampling path（故无 PAN）；
-- §3.3 L256：f3/f4/f5 reshape 到同尺寸 → concat → 1×1 → split 三分支 → Y_hg；
-- 式(3)：`ResB_{1×1}` → 采用 mwhl_paper_strict.py 的 1×1 残差块。
